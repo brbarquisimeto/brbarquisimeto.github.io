@@ -1,0 +1,10 @@
+name = "buscador-riv-bqto"
+main = "worker.js"
+compatibility_date = "2026-12-09"
+
+[triggers]
+crons = ["*/20 * * * *"]
+
+[[kv_namespaces]]
+binding = "CATALOG_KV"
+id = "ccecc8d7a71f49bdacb4a7c25e84ff7f"
