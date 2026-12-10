@@ -1,7 +1,7 @@
 const CONFIG = {
   BLOG_URL: "https://www.bienesraicesbarquisimeto.com.ve",
   SOURCE_BASE: "https://www.rivinotinto.com/bienesraicesbarquisimeto/",
-  CACHE_VERSION: "v13-fast-edge-catalog",
+  CACHE_VERSION: "v14-fast-edge-catalog",
   CACHE_TTL_SECONDS: 3600,     // 60 minutos de caché maestra en el borde de Cloudflare
   STALE_TTL_SECONDS: 86400,    // Hasta 24h de respaldo stale mientras revalida en segundo plano
   LIST_CACHE_TTL: 300,         // 5 minutos de caché HTTP en navegador/CDN para listados
@@ -572,7 +572,6 @@ async function handleCatalogSearchAndList(params, env, ctx, budget, forceRefresh
     pendingHydration,
     total: serializedList.length,
     properties: serializedList,
-    propiedades: serializedList,
   };
 }
 
@@ -1040,10 +1039,120 @@ function extractCardBlocks(html) {
   return blocks;
 }
 
+function isValidPropertyTitle(candidate) {
+  const text = String(candidate || "").trim();
+  if (text.length < 6 || text.length > 140) return false;
+  if (/propiedades\s+(?:destacadas|encontradas|similares)/i.test(text)) return false;
+  if (/inmuebles\s+similares/i.test(text)) return false;
+  if (/^(?:ver\s+(?:detalle|ficha|m[aá]s)|detalles|consultar|contactar|compartir|inicio|propiedades|contacto)$/i.test(text)) {
+    return false;
+  }
+  if (/^(?:descripci[oó]n|comodidades|caracter[ií]sticas|ubicaci[oó]n|informaci[oó]n\s+de\s+contacto|asesor\s+responsable)$/i.test(text)) {
+    return false;
+  }
+  if (/^(?:red\s+inmobiliaria\s+vinotinto|riv\s+(?:bienes\s+ra[ií]ces|br)\s*barquisimeto)$/i.test(text)) {
+    return false;
+  }
+  if (/^(?:US\s*\$|USD|\$|Bs\.?)[\s\d.,]*$/i.test(text)) return false;
+  if (/^\d+\s*(?:hab|ba[ñn]os|estac|m2|m²)/i.test(text)) return false;
+  return true;
+}
+
+function extractCardTitleFromHtml(cardHtml) {
+  // 1. Elementos con clase explícita de título (evaluando SOLO los atributos de la etiqueta de apertura)
+  const taggedMatches = [
+    ...cardHtml.matchAll(/<(h[1-6]|div|p|span|a)\b([^>]*)>([\s\S]*?)<\/\1>/gi),
+  ];
+
+  for (const m of taggedMatches) {
+    const attrs = m[2] || "";
+    if (!/\bclass=["'][^"']*\b(?:property-title|card-title|titulo-propiedad|detalle-titulo|title|titulo|nombre)\b[^"']*["']/i.test(attrs)) {
+      continue;
+    }
+    const candidate = cleanInlineText(m[3]);
+    if (isValidPropertyTitle(candidate)) {
+      return candidate;
+    }
+  }
+
+  // 2. Encabezados semánticos <h1>..<h6> dentro de la tarjeta
+  for (const hm of cardHtml.matchAll(/<(h[1-6])\b[^>]*>([\s\S]*?)<\/\1>/gi)) {
+    const candidate = cleanInlineText(hm[2]);
+    if (isValidPropertyTitle(candidate)) {
+      return candidate;
+    }
+  }
+
+  // 3. Enlace directo a detalle.php (texto interno o atributo title) o alt de imagen principal
+  for (const am of cardHtml.matchAll(/<a\b([^>]*href=["'][^"']*detalle\.php\?id=\d+[^"']*["'][^>]*)>([\s\S]*?)<\/a>/gi)) {
+    const anchorAttrs = am[1] || "";
+    const innerCandidate = cleanInlineText(am[2]);
+    if (isValidPropertyTitle(innerCandidate)) {
+      return innerCandidate;
+    }
+    const titleAttr = anchorAttrs.match(/\btitle=["']([^"']+)["']/i);
+    if (titleAttr) {
+      const attrCandidate = cleanInlineText(titleAttr[1]);
+      if (isValidPropertyTitle(attrCandidate)) {
+        return attrCandidate;
+      }
+    }
+  }
+
+  const imgAlt = cardHtml.match(/<img\b[^>]*\balt=["']([^"']+)["'][^>]*>/i);
+  if (imgAlt) {
+    const altCandidate = cleanInlineText(imgAlt[1]);
+    if (isValidPropertyTitle(altCandidate) && !/agente|asesor|logo/i.test(altCandidate)) {
+      return altCandidate;
+    }
+  }
+
+  return "";
+}
+
+function extractDetailTitleFromHtml(html, bodyHtml, pageTitle) {
+  // 1. Selector por clase explícita de título de ficha
+  for (const m of bodyHtml.matchAll(/<(h[1-4]|div|span)\b([^>]*)>([\s\S]*?)<\/\1>/gi)) {
+    const attrs = m[2] || "";
+    if (!/\bclass=["'][^"']*\b(?:property-title|titulo-propiedad|detalle-titulo|titulo-inmueble|card-title|title)\b[^"']*["']/i.test(attrs)) {
+      continue;
+    }
+    const candidate = cleanInlineText(m[3]);
+    if (isValidPropertyTitle(candidate)) {
+      return candidate;
+    }
+  }
+
+  // 2. Iterar todos los <h1> y <h2> del cuerpo ignorando cabeceras del sitio o secciones
+  for (const hm of bodyHtml.matchAll(/<(h[12])\b[^>]*>([\s\S]*?)<\/\1>/gi)) {
+    const candidate = cleanInlineText(hm[2]);
+    if (isValidPropertyTitle(candidate)) {
+      return candidate;
+    }
+  }
+
+  // 3. Meta og:title o <title> limpiando sufijos de marca
+  const ogMatch = html.match(/<meta\b[^>]*property=["']og:title["'][^>]*content=["']([^"']+)["'][^>]*>/i)
+    || html.match(/<meta\b[^>]*content=["']([^"']+)["'][^>]*property=["']og:title["'][^>]*>/i);
+  const rawMetaTitle = ogMatch ? cleanInlineText(ogMatch[1]) : pageTitle;
+
+  if (rawMetaTitle) {
+    const cleanedMeta = rawMetaTitle
+      .replace(/\s*[-|–—]\s*(?:RIV|Red Inmobiliaria Vinotinto|Barquisimeto).*$/i, "")
+      .trim();
+    if (isValidPropertyTitle(cleanedMeta)) {
+      return cleanedMeta;
+    }
+  }
+
+  return "";
+}
+
 function sanitizeCardTitle(rawTitle, plainText, tipo) {
   let title = String(rawTitle || "")
     .replace(/\r?\n/g, " ")
     .replace(/^[^\wÁÉÍÓÚÑa-záéíóúñ]*\d+\s+propiedades\s+encontradas.*$/i, "")
+    .replace(/^(?:c[oó]d(?:igo)?\.?\s*[:#-]?\s*[a-z0-9-]+\s*[-|–:]\s*)/i, "")
     .replace(/\s+US(?:\s*\$)?[\s\d.,]*$/i, "")
     .replace(/\s+USD[\s\d.,]*$/i, "")
     .replace(/\s+/g, " ")
@@ -1070,31 +1179,7 @@ function parseListingCard(id, cardHtml) {
   const operacion = detectOperation(plainText);
   const price = extractPriceInfo(plainText);
 
-  let rawTitle = "";
-  const headingMatches = [
-    ...cardHtml.matchAll(
-      /<(?:h[1-6]|div|p|span|a)\b[^>]*(?:class=["'][^"']*(?:title|titulo|nombre|card-title)[^"']*["']|>)([\s\S]*?)<\/(?:h[1-6]|div|p|span|a)>/gi
-    ),
-  ];
-
-  for (const hm of headingMatches) {
-    const tagFull = hm[0];
-    if (!/^<h[1-6]\b/i.test(tagFull) && !/(?:title|titulo|nombre|card-title)/i.test(tagFull)) {
-      continue;
-    }
-    const candidate = cleanInlineText(hm[1]);
-    if (
-      candidate.length >= 4 &&
-      candidate.length <= 130 &&
-      !/propiedades destacadas/i.test(candidate) &&
-      !/propiedades\s+encontradas/i.test(candidate) &&
-      !/ver detalle/i.test(candidate) &&
-      !/^(?:US\s*\$|USD|\$|Bs\.?)/i.test(candidate)
-    ) {
-      rawTitle = candidate;
-      break;
-    }
-  }
+  let rawTitle = extractCardTitleFromHtml(cardHtml);
 
   if (!rawTitle) {
     const typePattern =
@@ -1154,24 +1239,7 @@ async function fetchPropertyDetailFull(id, budget) {
   const bodyHtml = bodyMatch ? bodyMatch[1] : html;
   const plainText = htmlToText(bodyHtml);
 
-  let titulo = "";
-  const h1Match =
-    bodyHtml.match(/<h1[^>]*>([\s\S]*?)<\/h1>/i) || bodyHtml.match(/<h2[^>]*>([\s\S]*?)<\/h2>/i);
-  if (h1Match) {
-    const candidate = cleanInlineText(h1Match[1]);
-    if (
-      candidate &&
-      !/propiedades destacadas/i.test(candidate) &&
-      !/propiedades\s+encontradas/i.test(candidate)
-    ) {
-      titulo = candidate;
-    }
-  }
-  if (!titulo && pageTitle) {
-    titulo = pageTitle
-      .replace(/\s*[-|–—]\s*(?:RIV|Red Inmobiliaria Vinotinto|Barquisimeto).*$/i, "")
-      .trim();
-  }
+  const titulo = extractDetailTitleFromHtml(html, bodyHtml, pageTitle);
 
   const operacion = detectOperation(plainText.slice(0, 1400));
   const price = extractPriceInfo(plainText);
